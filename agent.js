@@ -3,6 +3,40 @@
  * v2.8.0 (Updated: AI Pipe integration + bug fixes)
  * Author: Gaurav Tomar (Original) & Assistant (fixes)
  */
+
+// Runs inside the sandbox worker (see executeCode), never in the page.
+function sandboxWorker() {
+    const LIMIT = 10000;                       // characters of output that go back to the model
+    const post = self.postMessage.bind(self);
+    const logs = [];
+    let used = 0;
+    const show = (value) => {
+        if (typeof value === 'string') return value;
+        try {
+            if (value instanceof Error) return String(value);
+            return JSON.stringify(value) ?? String(value);
+        } catch (_) {
+            try { return String(value); } catch (_) { return '[value cannot be shown]'; }
+        }
+    };
+    const clip = (text) => text.length > LIMIT ? text.slice(0, LIMIT) + ' … [output cut]' : text;
+    const log = (...args) => {
+        if (used > LIMIT) return;
+        const line = clip(args.map(show).join(' '));
+        used += line.length + 1;
+        logs.push(line);
+        if (used > LIMIT) logs.push('[more output cut]');
+    };
+    for (const name of ['log', 'info', 'warn', 'error', 'debug']) console[name] = log;
+    self.onmessage = async (event) => {
+        try {
+            post({ result: clip(show(await (0, eval)(event.data))), logs });
+        } catch (error) {
+            post({ error: clip(show(error)), logs });
+        }
+    };
+}
+
 class GyaanSetu {
     constructor() {
         this.version = '2.8.0';
@@ -79,12 +113,11 @@ class GyaanSetu {
         };
     }
 
+    // Only tools that really do something are offered to the model. web_search, process_file and
+    // create_visualization still return simulated results, which the model would present as real.
     initializeTools() {
         return [
-            { type: "function", function: { name: "web_search", description: "Search the web for current information", parameters: { type: "object", properties: { query: { type: "string" }, results: { type: "integer", default: 5 } }, required: ["query"] } } },
-            { type: "function", function: { name: "execute_code", description: "Execute JavaScript code safely", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] } } },
-            { type: "function", function: { name: "process_file", description: "Process and analyze uploaded files", parameters: { type: "object", properties: { fileId: { type: "string" }, operation: { type: "string", default: "analyze" } }, required: ["fileId"] } } },
-            { type: "function", function: { name: "create_visualization", description: "Create data visualizations", parameters: { type: "object", properties: { data: { type: "string" }, type: { type: "string", default: "line" }, title: { type: "string" } }, required: ["data"] } } }
+            { type: "function", function: { name: "execute_code", description: "Run JavaScript in an isolated sandbox (no page, storage or network access, 5 second limit). Returns the value of the last expression and the console output.", parameters: { type: "object", properties: { code: { type: "string", description: "JavaScript to run. End with the expression whose value you need; do not use a top-level return or await." } }, required: ["code"] } } }
         ];
     }
 
@@ -384,25 +417,20 @@ class GyaanSetu {
                 this.updatePerformanceDisplay();
 
                 const response = this.parseAPIResponse(responseData, this.state.settings.llm.provider);
-                if (response && response.content) {
+                const calls = (response && response.tool_calls) || [];
+                if (response && response.content && !calls.length) {
                     this.addMessage('assistant', response.content, conversationId);
                 }
 
                 // handle tool_calls if provider returns them (best-effort)
-                if (response && response.tool_calls && response.tool_calls.length > 0) {
-                    this.addMessage('assistant', `Using tools: ${response.tool_calls.map(tc => tc.function.name).join(', ')}`, conversationId);
-                    // push tool call object into conversation
-                    conversation.messages.push({ role: 'assistant', content: null, tool_calls: response.tool_calls });
-                    const toolResults = await Promise.all(response.tool_calls.map(tc => this.executeTool(tc)));
+                if (calls.length > 0) {
+                    const text = response.content || `Using tools: ${calls.map(tc => tc.function.name).join(', ')}`;
+                    this.addMessage('assistant', text, conversationId, { tool_calls: calls });
+                    const toolResults = await Promise.all(calls.map(tc => this.executeTool(tc, conversationId)));
                     toolResults.forEach((result, index) => {
-                        conversation.messages.push({
-                            role: 'tool',
-                            tool_call_id: response.tool_calls[index].id,
-                            name: response.tool_calls[index].function.name,
-                            content: JSON.stringify(result)
-                        });
-                        this.addMessage('tool', JSON.stringify(result), conversationId);
+                        this.addMessage('tool', JSON.stringify(result), conversationId, { tool_call_id: calls[index].id });
                     });
+                    if (maxTurns === 0) this.addMessage('system', 'Stopped after 5 steps with tools.', conversationId, { uiOnly: true });
                     // loop again to allow model to consume tool outputs
                 } else {
                     // no tools — stop
@@ -417,13 +445,27 @@ class GyaanSetu {
     }
 
     // ---------- LLM calls ----------
+    // The conversation in the OpenAI chat format. The API refuses a tool call without its result (and a result
+    // without its call), so they are sent together or not at all, e.g. when one of them was deleted in the chat.
+    toApiMessages(messages) {
+        const textOf = (m) => typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+        const results = new Map(messages.filter(m => m.role === 'tool' && m.tool_call_id).map(m => [m.tool_call_id, m]));
+        const out = [];
+        for (const m of messages) {
+            if (m.uiOnly || m.role === 'tool' || !m.content) continue;
+            const calls = m.tool_calls || [];
+            if (calls.length && calls.every(c => results.has(c.id))) {
+                out.push({ role: 'assistant', content: textOf(m), tool_calls: calls });
+                calls.forEach(c => out.push({ role: 'tool', tool_call_id: c.id, content: textOf(results.get(c.id)) }));
+            } else {
+                out.push({ role: m.role, content: textOf(m) });
+            }
+        }
+        return out;
+    }
+
     async callLLM(conversation) {
-        // Build messages in provider-agnostic shape (OpenAI chat style)
-        const messagesForApi = conversation.messages.map(m => {
-            // keep tool & system & user & assistant roles
-            if (m.role === 'tool') return { role: 'system', content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content) };
-            return { role: m.role, content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content) };
-        }).filter(m => !!m.content);
+        const messagesForApi = this.toApiMessages(conversation.messages);
 
         const { provider, apiKey, model, maxTokens, temperature } = this.state.settings.llm || {};
         if (!provider) throw new Error('No LLM provider configured.');
@@ -440,7 +482,7 @@ class GyaanSetu {
             case 'openai':
                 apiUrl = 'https://api.openai.com/v1/chat/completions';
                 headers.Authorization = `Bearer ${apiKey}`;
-                body = { model, messages: messagesForApi, max_tokens: maxTokens, temperature };
+                body = { model, messages: messagesForApi, tools: this.tools, max_tokens: maxTokens, temperature };
                 break;
 
             case 'google':
@@ -461,7 +503,8 @@ class GyaanSetu {
                 headers.Authorization = `Bearer ${apiKey}`;
                 body = {
                     model: model || 'openai/gpt-4o-mini', // fallback
-                    messages: messagesForApi.map(m => ({ role: m.role, content: m.content })),
+                    messages: messagesForApi,
+                    tools: this.tools,
                     max_tokens: maxTokens,
                     temperature
                 };
@@ -520,18 +563,17 @@ class GyaanSetu {
         }
     }
 
-    // ---------- tool execution (stubs) ----------
-    async executeTool(toolCall) {
+    // ---------- tool execution ----------
+    async executeTool(toolCall, conversationId = this.state.currentConversationId) {
         const func = toolCall.function || {};
-        const name = func.name || func?.name || 'unknown';
-        let args = {};
+        const name = func.name || 'unknown';
+        this.addMessage('system', `Executing tool: ${name}`, conversationId, { uiOnly: true });
+        let args;
         try {
-            if (toolCall.arguments) {
-                args = typeof toolCall.arguments === 'string' ? JSON.parse(toolCall.arguments) : toolCall.arguments;
-            }
-        } catch (e) { args = {}; }
-
-        this.addMessage('system', `Executing tool: ${name}`, this.state.currentConversationId);
+            args = typeof func.arguments === 'string' ? JSON.parse(func.arguments || '{}') : (func.arguments || {});
+        } catch (e) {
+            return { error: `The arguments are not valid JSON: ${e.message}` };
+        }
         switch (name) {
             case 'web_search': return await this.executeWebSearch(args);
             case 'execute_code': return await this.executeCode(args);
@@ -542,12 +584,49 @@ class GyaanSetu {
     }
 
     async executeWebSearch({ query, results = 5 }) { return { status: `Simulated search for: ${query}`, items: [] }; }
-    async executeCode({ code }) { return { output: `Simulated execution of: ${code}` }; }
+
+    // Runs JavaScript in a Web Worker inside a sandboxed iframe. The code cannot reach this page, its storage (the
+    // API key is there) or the network, and an endless loop cannot freeze the page: the frame is removed after timeoutMs.
+    async executeCode({ code } = {}, timeoutMs = 5000) {
+        if (typeof code !== 'string' || !code.trim()) return { error: 'No code to run.', logs: [] };
+        const worker = JSON.stringify(`(${sandboxWorker})()`).replace(/</g, '\\u003c');
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-scripts');       // never allow-same-origin
+        frame.style.display = 'none';
+        frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:">
+<script>onmessage = (event) => {
+    const worker = new Worker(URL.createObjectURL(new Blob([${worker}])));
+    worker.onmessage = (reply) => parent.postMessage(reply.data, '*');
+    worker.onerror = (error) => parent.postMessage({ error: error.message }, '*');
+    worker.postMessage(event.data);
+};</script>`;
+        let timer, onReply;
+        try {
+            return await new Promise((resolve) => {
+                onReply = (event) => {
+                    if (event.source !== frame.contentWindow) return;
+                    const reply = event.data || {};
+                    const logs = Array.isArray(reply.logs) ? reply.logs.map(String) : [];
+                    resolve('error' in Object(reply) ? { error: String(reply.error), logs } : { result: String(reply.result), logs });
+                };
+                window.addEventListener('message', onReply);
+                timer = setTimeout(() => resolve({ error: `Stopped: the code ran longer than ${timeoutMs / 1000} seconds.`, logs: [] }), timeoutMs);
+                frame.onload = () => frame.contentWindow.postMessage(code, '*');
+                document.body.appendChild(frame);
+            });
+        } finally {
+            clearTimeout(timer);
+            window.removeEventListener('message', onReply);
+            frame.remove();
+        }
+    }
+
     async processFile({ fileId, operation }) { return { result: `Simulated ${operation} on file ${fileId}` }; }
     async createVisualization({ data, type, title }) { return { chartUrl: `Simulated ${type} chart titled "${title}"` }; }
 
     // ---------- messages in UI ----------
-    addMessage(role, content, conversationId) {
+    // extra: tool_calls / tool_call_id for the API, uiOnly for a notice the model must not see
+    addMessage(role, content, conversationId, extra = {}) {
         try {
             // ensure conversationId
             const convId = conversationId || this.state.currentConversationId;
@@ -556,7 +635,7 @@ class GyaanSetu {
             if (!conversation) return;
             if (content === null || content === undefined) return;
 
-            const message = { id: `msg_${Date.now()}`, role, content, timestamp: Date.now() };
+            const message = { id: `msg_${Date.now()}`, role, content, timestamp: Date.now(), ...extra };
             conversation.messages.push(message);
 
             if (role !== 'system' && typeof content === 'string') {
@@ -584,7 +663,10 @@ class GyaanSetu {
 
             // If content is a string and marked exists, render markdown
             let processedContent = '';
-            if (typeof message.content === 'string' && window.marked) {
+            if (message.role === 'tool') {
+                // output of code: shown as text, never as HTML, or it could run in this page
+                processedContent = `<pre><code>${this.escapeHtml(message.content)}</code></pre>`;
+            } else if (typeof message.content === 'string' && window.marked) {
                 try { processedContent = marked.parse(message.content); } catch (e) { processedContent = `<p>${this.escapeHtml(message.content)}</p>`; }
             } else if (typeof message.content === 'string') {
                 processedContent = `<p>${this.escapeHtml(message.content)}</p>`;
