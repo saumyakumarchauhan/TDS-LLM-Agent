@@ -19,9 +19,9 @@ Modern LLM agents aren’t limited to text — they dynamically integrate multip
 - Uses **OpenAI-style tool/function calls** for tool invocation.  
 
 ✅ **Supported Tools**  
-- 🔎 **Google Search Snippets** – Fetch relevant web info.  
+- 🔎 **Google Search Snippets** – Planned: the search tool is not connected yet.  
 - 🔗 **AI Pipe Proxy API** – Flexible AI workflows & pipelines.  
-- ⚡ **JavaScript Sandbox** – Execute JS code securely inside the browser.  
+- ⚡ **JavaScript Sandbox** – Runs the agent's JS in an isolated sandbox: it can't touch the page, your saved API key or the network, and it stops after 5 seconds.
 
 ✅ **Robust UI/UX**  
 - Bootstrap-based clean design.  
